@@ -1334,6 +1334,33 @@ authRoutes.post('/logout', async (req, res, next) => {
       }
     }
 
+    let endSessionUrl: string | undefined;
+    const mainSettings = settings.main as {
+      oidcLogin?: boolean;
+      localLogin?: boolean;
+    };
+    const oidcSettings = (
+      settings as { oidc?: { providers?: { issuerUrl?: string }[] } }
+    ).oidc;
+    const issuerUrl = oidcSettings?.providers?.[0]?.issuerUrl;
+    if (mainSettings.oidcLogin && !mainSettings.localLogin && issuerUrl) {
+      try {
+        const discoveryUrl = new URL(
+          '.well-known/openid-configuration',
+          issuerUrl.endsWith('/') ? issuerUrl : `${issuerUrl}/`
+        ).toString();
+        const discoveryRes = await axios.get<{ end_session_endpoint?: string }>(
+          discoveryUrl,
+          { timeout: 2000 }
+        );
+        if (discoveryRes.data?.end_session_endpoint) {
+          endSessionUrl = discoveryRes.data.end_session_endpoint;
+        }
+      } catch {
+        // Fall back cleanly to app-only logout if OIDC discovery is unreachable
+      }
+    }
+
     req.session?.destroy((err: Error | null) => {
       if (err) {
         logger.error('Failed to destroy session', {
@@ -1347,7 +1374,11 @@ authRoutes.post('/logout', async (req, res, next) => {
         label: 'Auth',
         userId,
       });
-      res.status(200).json({ status: 'ok' });
+      res
+        .status(200)
+        .json(
+          endSessionUrl ? { status: 'ok', endSessionUrl } : { status: 'ok' }
+        );
     });
   } catch (error) {
     logger.error('Error during logout process', {

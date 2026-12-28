@@ -313,28 +313,77 @@ class DiscordAgent
         ? (payload.notifyUser?.settings?.locale as AvailableLocale)
         : (settings.options.locale as AvailableLocale);
 
-      const webhookUrl = new URL(settings.options.webhookUrl);
-      if (settings.options.webhookThreadId) {
-        webhookUrl.searchParams.set(
-          'thread_id',
-          settings.options.webhookThreadId
-        );
-      }
-
-      await axios.post(webhookUrl.toString(), {
+      const webhookPayload: DiscordWebhookPayload = {
         username: settings.options.botUsername
           ? settings.options.botUsername
           : getSettings().main.applicationTitle,
         avatar_url: settings.options.botAvatarUrl,
         embeds: [this.buildEmbed(type, payload, locale)],
         content: userMentions.join(' '),
+        tts: false,
         allowed_mentions: {
           users: allowedUserIds,
           roles: allowedRoleIds,
         },
-      } as DiscordWebhookPayload);
+      };
 
-      return true;
+      // Collect all webhook URLs and validate they are Discord webhooks
+      const webhookUrls = [
+        settings.options.webhookUrl,
+        settings.options.webhookUrl2,
+        settings.options.webhookUrl3,
+        settings.options.webhookUrl4,
+        settings.options.webhookUrl5,
+      ].filter((url): url is string => {
+        if (!url || url.trim() === '') return false;
+        // Validate it's a Discord webhook URL to prevent SSRF
+        try {
+          const urlObj = new URL(url);
+          return (
+            urlObj.hostname === 'discord.com' ||
+            urlObj.hostname.endsWith('.discord.com')
+          );
+        } catch {
+          return false;
+        }
+      });
+
+      // thread_id is scoped to the channel behind the primary webhook, so it is
+      // only applied there; the other webhooks post to channels where that
+      // thread does not exist and would be rejected.
+      const threadId = settings.options.webhookThreadId;
+      const targets = webhookUrls.map((url, index) => {
+        if (index !== 0 || !threadId) {
+          return url;
+        }
+        const urlWithThread = new URL(url);
+        urlWithThread.searchParams.set('thread_id', threadId);
+        return urlWithThread.toString();
+      });
+
+      // Send to all configured webhooks
+      const results = await Promise.allSettled(
+        targets.map((url) => axios.post(url, webhookPayload))
+      );
+
+      // Log any failures
+      results.forEach((result, index) => {
+        if (result.status === 'rejected') {
+          logger.error(
+            `Error sending Discord notification to webhook ${index + 1}`,
+            {
+              label: 'Notifications',
+              type: Notification[type],
+              subject: payload.subject,
+              errorMessage: result.reason?.message,
+              response: result.reason?.response?.data,
+            }
+          );
+        }
+      });
+
+      // Return true if at least one webhook succeeded
+      return results.some((result) => result.status === 'fulfilled');
     } catch (e) {
       logger.error('Error sending Discord notification', {
         label: 'Notifications',
