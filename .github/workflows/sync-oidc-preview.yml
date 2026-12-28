@@ -1,0 +1,215 @@
+name: Sync OIDC Preview with Upstream
+
+on:
+  schedule:
+    # Run daily at 3 AM UTC (offset 1h from stable sync-and-release.yml)
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force rebuild even if this upstream OIDC commit is already tagged'
+        required: false
+        type: boolean
+        default: false
+      upstream_ref:
+        description: 'Upstream ref to track (defaults to refs/tags/preview-new-oidc)'
+        required: false
+        type: string
+        default: 'refs/tags/preview-new-oidc'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-oidc-preview
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: https://github.com/seerr-team/seerr.git
+  PREVIEW_BRANCH: oidc-preview
+
+jobs:
+  sync-oidc-preview:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.PAT_TOKEN }}
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream OIDC ref
+        id: upstream_oidc
+        env:
+          UPSTREAM_REF: ${{ github.event.inputs.upstream_ref || 'refs/tags/preview-new-oidc' }}
+        run: |
+          set -euo pipefail
+          git remote add upstream "$UPSTREAM_REPO" 2>/dev/null || true
+
+          if ! git ls-remote --exit-code upstream "$UPSTREAM_REF" >/dev/null 2>&1; then
+            echo "missing_ref=true" >> "$GITHUB_OUTPUT"
+            echo "upstream_ref=$UPSTREAM_REF" >> "$GITHUB_OUTPUT"
+            echo "::error::Upstream ref '$UPSTREAM_REF' does not exist on $UPSTREAM_REPO (it may have been renamed, deleted, or merged)."
+            exit 1
+          fi
+
+          git fetch --force --no-tags upstream "+$UPSTREAM_REF:refs/remotes/upstream/oidc-target"
+          FULL_SHA="$(git rev-parse refs/remotes/upstream/oidc-target^{commit})"
+          SHORT_SHA="$(git rev-parse --short=8 "$FULL_SHA")"
+          TAG_NAME="oidc-$SHORT_SHA"
+
+          {
+            echo "upstream_ref=$UPSTREAM_REF"
+            echo "full_sha=$FULL_SHA"
+            echo "short_sha=$SHORT_SHA"
+            echo "tag_name=$TAG_NAME"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Latest upstream $UPSTREAM_REF: $FULL_SHA ($TAG_NAME)"
+
+      - name: Check if already synced
+        id: check_sync
+        env:
+          TAG_NAME: ${{ steps.upstream_oidc.outputs.tag_name }}
+          FORCE: ${{ github.event.inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "$FORCE" = "true" ]; then
+            echo "already_synced=false" >> "$GITHUB_OUTPUT"
+            echo "Force rebuild requested"
+          elif git ls-remote --exit-code --tags origin "refs/tags/$TAG_NAME" >/dev/null 2>&1; then
+            echo "already_synced=true" >> "$GITHUB_OUTPUT"
+            echo "Already synced to $TAG_NAME"
+          else
+            echo "already_synced=false" >> "$GITHUB_OUTPUT"
+            echo "Need to build $TAG_NAME"
+          fi
+
+      - name: Setup Node.js
+        if: steps.check_sync.outputs.already_synced == 'false'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup pnpm
+        if: steps.check_sync.outputs.already_synced == 'false'
+        uses: pnpm/action-setup@v4
+
+      - name: Rebuild oidc-preview from upstream and merge custom develop changes
+        if: steps.check_sync.outputs.already_synced == 'false'
+        id: merge
+        env:
+          UPSTREAM_REF: ${{ steps.upstream_oidc.outputs.upstream_ref }}
+          FULL_SHA: ${{ steps.upstream_oidc.outputs.full_sha }}
+          TAG_NAME: ${{ steps.upstream_oidc.outputs.tag_name }}
+        run: |
+          set -uo pipefail
+
+          # Always rebuild the preview branch fresh from the latest upstream commit
+          # so upstream force-pushes/rebases never leave stale rewritten commits or
+          # accumulate phantom merge conflicts on a long-lived preview branch.
+          git checkout -B "$PREVIEW_BRANCH" "$FULL_SHA"
+
+          if ! git merge --no-edit origin/develop -m "Merge fork develop custom changes into $TAG_NAME ($UPSTREAM_REF)"; then
+            CONFLICTS="$(git diff --name-only --diff-filter=U)"
+
+            # pnpm-lock.yaml is generated, not authored: take upstream's lockfile
+            # and regenerate it against the merged package.json. Any other conflict
+            # requires human resolution so changes are never silently dropped.
+            if [ "$CONFLICTS" = "pnpm-lock.yaml" ]; then
+              git checkout --ours pnpm-lock.yaml
+              pnpm install --lockfile-only --no-frozen-lockfile
+              git add pnpm-lock.yaml
+              git commit --no-edit
+            else
+              git merge --abort
+              {
+                echo "conflicts<<CONFLICT_EOF"
+                echo "$CONFLICTS"
+                echo "CONFLICT_EOF"
+              } >> "$GITHUB_OUTPUT"
+              echo "::error::Cannot merge origin/develop onto upstream/$UPSTREAM_REF ($TAG_NAME) - $(echo "$CONFLICTS" | wc -l | tr -d ' ') file(s) conflict"
+              echo "$CONFLICTS" | sed 's/^/  - /'
+              exit 1
+            fi
+          fi
+
+          # Move/create the commit-pinned preview tag and force-update oidc-preview
+          # (preview-only branch; develop and :latest remain untouched).
+          git tag -f "$TAG_NAME"
+          git push --force-with-lease origin "$PREVIEW_BRANCH"
+          git push --force origin "refs/tags/$TAG_NAME"
+
+      - name: Set up Docker Buildx
+        if: steps.check_sync.outputs.already_synced == 'false'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        if: steps.check_sync.outputs.already_synced == 'false'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Extract metadata
+        if: steps.check_sync.outputs.already_synced == 'false'
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ secrets.DOCKER_USERNAME }}/seerr
+          tags: |
+            type=raw,value=${{ steps.upstream_oidc.outputs.tag_name }}
+            type=raw,value=oidc-preview
+
+      - name: Build and push Docker image
+        if: steps.check_sync.outputs.already_synced == 'false'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            COMMIT_TAG=${{ steps.upstream_oidc.outputs.tag_name }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Notify on failure
+        if: failure()
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          CONFLICTS: ${{ steps.merge.outputs.conflicts }}
+          MISSING_REF: ${{ steps.upstream_oidc.outputs.missing_ref }}
+          UPSTREAM_REF: ${{ steps.upstream_oidc.outputs.upstream_ref || github.event.inputs.upstream_ref || 'refs/tags/preview-new-oidc' }}
+          TAG_NAME: ${{ steps.upstream_oidc.outputs.tag_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+
+          if [ "$MISSING_REF" = "true" ]; then
+            TITLE="OIDC preview sync failed: $UPSTREAM_REF not found"
+            BODY="Ref \`$UPSTREAM_REF\` is missing on \`seerr-team/seerr\`. Nothing was tagged or built. Update \`upstream_ref\` or retire this preview workflow if OIDC was merged into stable/develop."
+          elif [ -n "$CONFLICTS" ]; then
+            TITLE="OIDC preview blocked: $TAG_NAME needs a manual merge"
+            BODY="Merging \`develop\` onto \`upstream/$UPSTREAM_REF\` (\`$TAG_NAME\`) conflicted, so \`oidc-preview\` was not updated and no image was pushed."
+            BODY="$BODY"$'\n\n'"Conflicting files:"$'\n'"$(echo "$CONFLICTS" | sed 's/^/- /')"
+            BODY="$BODY"$'\n\n'"Check the upstream changes, update custom code or resolve manually, then re-run with \`force\` enabled."
+          else
+            TITLE="OIDC preview sync failed: ${TAG_NAME:-$UPSTREAM_REF}"
+            BODY="The sync-oidc-preview run failed before publishing. Neither \`oidc-preview\` nor \`:latest\` was affected."
+          fi
+
+          echo "$BODY"
+
+          if [ -n "$DISCORD_WEBHOOK" ]; then
+            jq -n --arg t "$TITLE" --arg b "$BODY" --arg u "$RUN_URL" \
+              '{embeds:[{title:$t,description:($b+"\n\n[View run]("+$u+")"),color:15158332}]}' \
+            | curl -sS -H "Content-Type: application/json" -X POST -d @- "$DISCORD_WEBHOOK" || true
+          fi
