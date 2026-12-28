@@ -84,7 +84,15 @@ const UserDropdown = () => {
       // continue logout regardless
     }
 
-    const response = await axios.post('/api/v1/auth/logout');
+    const response = await axios.post<{
+      status?: string;
+      endSessionUrl?: string;
+    }>('/api/v1/auth/logout');
+
+    if (response.data?.endSessionUrl) {
+      window.location.href = response.data.endSessionUrl;
+      return;
+    }
 
     if (response.data?.status === 'ok') {
       revalidate();
